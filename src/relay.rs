@@ -1,0 +1,285 @@
+#[cfg(feature = "tokio")]
+use crate::frame::read_frame_async_with_max_payload_size;
+use crate::frame::{DEFAULT_MAX_PAYLOAD_SIZE, Frame, FrameError, read_frame_with_max_payload_size};
+#[cfg(feature = "tokio")]
+use std::future::Future;
+use std::io::{Read, Seek, SeekFrom, Write};
+
+pub trait Relay {
+    fn send(&mut self, frame: &Frame) -> Result<(), FrameError>;
+    fn receive(&mut self) -> Result<Frame, FrameError>;
+    fn close(&mut self) -> Result<(), FrameError>;
+}
+
+pub struct SocketRelay<T> {
+    transport: T,
+    max_payload_size: usize,
+}
+
+impl<T> SocketRelay<T> {
+    pub fn new(transport: T) -> Self {
+        SocketRelay {
+            transport,
+            max_payload_size: DEFAULT_MAX_PAYLOAD_SIZE,
+        }
+    }
+
+    pub fn with_max_payload_size(transport: T, max_payload_size: usize) -> Self {
+        SocketRelay {
+            transport,
+            max_payload_size,
+        }
+    }
+
+    pub fn into_inner(self) -> T {
+        self.transport
+    }
+}
+
+impl<T: Read + Write> Relay for SocketRelay<T> {
+    fn send(&mut self, frame: &Frame) -> Result<(), FrameError> {
+        frame.write_to(&mut self.transport)?;
+        self.transport.flush()?;
+        Ok(())
+    }
+
+    fn receive(&mut self) -> Result<Frame, FrameError> {
+        read_frame_with_max_payload_size(&mut self.transport, self.max_payload_size)
+    }
+
+    fn close(&mut self) -> Result<(), FrameError> {
+        self.transport.flush()?;
+        Ok(())
+    }
+}
+
+#[cfg(feature = "tokio")]
+pub struct AsyncSocketRelay<T> {
+    transport: T,
+    max_payload_size: usize,
+}
+
+#[cfg(feature = "tokio")]
+impl<T> AsyncSocketRelay<T> {
+    pub fn new(transport: T) -> Self {
+        AsyncSocketRelay {
+            transport,
+            max_payload_size: DEFAULT_MAX_PAYLOAD_SIZE,
+        }
+    }
+
+    pub fn with_max_payload_size(transport: T, max_payload_size: usize) -> Self {
+        AsyncSocketRelay {
+            transport,
+            max_payload_size,
+        }
+    }
+
+    pub fn into_inner(self) -> T {
+        self.transport
+    }
+}
+
+#[cfg(feature = "tokio")]
+impl<T> AsyncSocketRelay<T>
+where
+    T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    pub async fn send(&mut self, frame: &Frame) -> Result<(), FrameError> {
+        use tokio::io::AsyncWriteExt;
+
+        frame.write_to_async(&mut self.transport).await?;
+        self.transport.flush().await?;
+        Ok(())
+    }
+
+    pub async fn receive(&mut self) -> Result<Frame, FrameError> {
+        read_frame_async_with_max_payload_size(&mut self.transport, self.max_payload_size).await
+    }
+
+    pub async fn close(&mut self) -> Result<(), FrameError> {
+        use tokio::io::AsyncWriteExt;
+
+        self.transport.flush().await?;
+        Ok(())
+    }
+}
+
+#[cfg(feature = "tokio")]
+pub trait AsyncRelay {
+    fn send<'a>(
+        &'a mut self,
+        frame: &'a Frame,
+    ) -> impl Future<Output = Result<(), FrameError>> + Send + 'a;
+
+    fn receive<'a>(&'a mut self) -> impl Future<Output = Result<Frame, FrameError>> + Send + 'a;
+
+    fn close<'a>(&'a mut self) -> impl Future<Output = Result<(), FrameError>> + Send + 'a;
+}
+
+#[cfg(feature = "tokio")]
+impl<T> AsyncRelay for AsyncSocketRelay<T>
+where
+    T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send,
+{
+    #[allow(clippy::manual_async_fn)]
+    fn send<'a>(
+        &'a mut self,
+        frame: &'a Frame,
+    ) -> impl Future<Output = Result<(), FrameError>> + Send + 'a {
+        async move { AsyncSocketRelay::send(self, frame).await }
+    }
+
+    #[allow(clippy::manual_async_fn)]
+    fn receive<'a>(&'a mut self) -> impl Future<Output = Result<Frame, FrameError>> + Send + 'a {
+        async move { AsyncSocketRelay::receive(self).await }
+    }
+
+    #[allow(clippy::manual_async_fn)]
+    fn close<'a>(&'a mut self) -> impl Future<Output = Result<(), FrameError>> + Send + 'a {
+        async move { AsyncSocketRelay::close(self).await }
+    }
+}
+
+pub struct PipeRelay<R, W> {
+    input: R,
+    output: W,
+    max_payload_size: usize,
+}
+
+impl<R, W> PipeRelay<R, W> {
+    pub fn new(input: R, output: W) -> Self {
+        PipeRelay {
+            input,
+            output,
+            max_payload_size: DEFAULT_MAX_PAYLOAD_SIZE,
+        }
+    }
+
+    pub fn with_max_payload_size(input: R, output: W, max_payload_size: usize) -> Self {
+        PipeRelay {
+            input,
+            output,
+            max_payload_size,
+        }
+    }
+
+    pub fn into_inner(self) -> (R, W) {
+        (self.input, self.output)
+    }
+}
+
+impl<R: Read, W: Write> Relay for PipeRelay<R, W> {
+    fn send(&mut self, frame: &Frame) -> Result<(), FrameError> {
+        frame.write_to(&mut self.output)?;
+        self.output.flush()?;
+        Ok(())
+    }
+
+    fn receive(&mut self) -> Result<Frame, FrameError> {
+        read_frame_with_max_payload_size(&mut self.input, self.max_payload_size)
+    }
+
+    fn close(&mut self) -> Result<(), FrameError> {
+        self.output.flush()?;
+        Ok(())
+    }
+}
+
+pub struct StreamRelay<T> {
+    transport: T,
+    read_position: u64,
+    max_payload_size: usize,
+}
+
+impl<T> StreamRelay<T> {
+    pub fn new(transport: T) -> Self {
+        StreamRelay {
+            transport,
+            read_position: 0,
+            max_payload_size: DEFAULT_MAX_PAYLOAD_SIZE,
+        }
+    }
+
+    pub fn with_max_payload_size(transport: T, max_payload_size: usize) -> Self {
+        StreamRelay {
+            transport,
+            read_position: 0,
+            max_payload_size,
+        }
+    }
+
+    pub fn into_inner(self) -> T {
+        self.transport
+    }
+}
+
+impl<T: Read + Write + Seek> Relay for StreamRelay<T> {
+    fn send(&mut self, frame: &Frame) -> Result<(), FrameError> {
+        self.transport.seek(SeekFrom::End(0))?;
+        frame.write_to(&mut self.transport)?;
+        self.transport.flush()?;
+        Ok(())
+    }
+
+    fn receive(&mut self) -> Result<Frame, FrameError> {
+        self.transport.seek(SeekFrom::Start(self.read_position))?;
+        let frame = read_frame_with_max_payload_size(&mut self.transport, self.max_payload_size)?;
+        self.read_position = self.transport.stream_position()?;
+        Ok(frame)
+    }
+
+    fn close(&mut self) -> Result<(), FrameError> {
+        self.transport.flush()?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::frame::{Flags, Frame, StreamFlags, VERSION_1};
+    use std::io::Cursor;
+
+    #[test]
+    fn it_succeeds_on_loopback_without_manual_rewind() {
+        let payload = b"hello";
+        let options = [0xAABBCCDD, 0x11223344];
+        let frame = Frame::with_stream_flags(
+            VERSION_1,
+            Flags::ERROR | Flags::CODEC_JSON,
+            StreamFlags::STREAM,
+            options.to_vec(),
+            payload.to_vec(),
+        );
+
+        let mut relay = StreamRelay::new(Cursor::new(Vec::new()));
+        relay.send(&frame).unwrap();
+
+        let parsed = relay.receive().unwrap();
+        assert_eq!(parsed, frame);
+        assert_eq!(parsed.header.version, frame.header.version);
+        assert_eq!(parsed.header.header_length, frame.header.header_length);
+        assert!(parsed.header.flags.contains(Flags::ERROR));
+        assert!(parsed.header.flags.contains(Flags::CODEC_JSON));
+        assert!(parsed.header.stream_flags.contains(StreamFlags::STREAM));
+        assert_eq!(parsed.header.payload_length, frame.header.payload_length);
+        assert_eq!(parsed.options, frame.options);
+        assert_eq!(parsed.payload, frame.payload);
+    }
+
+    #[test]
+    fn it_succeeds_with_pipe_relay() {
+        let frame = Frame::new(VERSION_1, Flags::CODEC_RAW, vec![1], b"payload".to_vec());
+        let input = Cursor::new(frame.to_bytes());
+        let output = Cursor::new(Vec::new());
+
+        let mut relay = PipeRelay::new(input, output);
+        let parsed = relay.receive().unwrap();
+        assert_eq!(parsed, frame);
+
+        relay.send(&frame).unwrap();
+        let (_, output) = relay.into_inner();
+        assert!(!output.into_inner().is_empty());
+    }
+}

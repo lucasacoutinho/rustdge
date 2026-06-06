@@ -1,0 +1,14 @@
+syntax = "proto3";
+
+package rustdge.bridge;
+
+option php_namespace = "Rustdge\\Bridge\\Proto";
+option php_metadata_namespace = "Rustdge\\Bridge\\Proto\\GPBMetadata";
+
+message HelloRequest {
+  string name = 1;
+}
+
+message HelloResponse {
+  string message = 1;
+}

@@ -1,0 +1,70 @@
+x-rust-server: &rust-server
+  build:
+    context: ../..
+    dockerfile: examples/basic/rust-server/Dockerfile
+  healthcheck:
+    test: ["CMD", "rustdge-example-server", "healthcheck"]
+    interval: 1s
+    timeout: 1s
+    retries: 30
+    start_period: 1s
+
+services:
+  rust-server-json-tcp:
+    <<: *rust-server
+    environment:
+      RUSTDGE_ADDR: 0.0.0.0:6001
+      RUSTDGE_CODEC: json
+
+  rust-server-json-unix:
+    <<: *rust-server
+    environment:
+      RUSTDGE_ADDR: unix:///run/rustdge/json.sock
+      RUSTDGE_CODEC: json
+    volumes:
+      - rustdge-socket:/run/rustdge
+
+  rust-server-msgpack:
+    <<: *rust-server
+    environment:
+      RUSTDGE_ADDR: 0.0.0.0:6002
+      RUSTDGE_CODEC: msgpack
+
+  rust-server-proto:
+    <<: *rust-server
+    environment:
+      RUSTDGE_ADDR: 0.0.0.0:6003
+      RUSTDGE_CODEC: proto
+
+  rust-server-raw:
+    <<: *rust-server
+    environment:
+      RUSTDGE_ADDR: 0.0.0.0:6004
+      RUSTDGE_CODEC: raw
+
+  bridge-tests:
+    build:
+      context: .
+      dockerfile: php/Dockerfile
+    environment:
+      RUSTDGE_JSON_TCP_ADDR: tcp://rust-server-json-tcp:6001
+      RUSTDGE_JSON_UNIX_ADDR: unix:///run/rustdge/json.sock
+      RUSTDGE_MSGPACK_ADDR: tcp://rust-server-msgpack:6002
+      RUSTDGE_PROTO_ADDR: tcp://rust-server-proto:6003
+      RUSTDGE_RAW_ADDR: tcp://rust-server-raw:6004
+    volumes:
+      - rustdge-socket:/run/rustdge
+    depends_on:
+      rust-server-json-tcp:
+        condition: service_healthy
+      rust-server-json-unix:
+        condition: service_healthy
+      rust-server-msgpack:
+        condition: service_healthy
+      rust-server-proto:
+        condition: service_healthy
+      rust-server-raw:
+        condition: service_healthy
+
+volumes:
+  rustdge-socket:

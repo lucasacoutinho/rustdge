@@ -1,0 +1,4 @@
+target
+examples/basic/php/generated/*
+!examples/basic/php/generated/.gitkeep
+examples/basic/php/vendor

@@ -1,0 +1,55 @@
+[package]
+name = "rustdge"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+description = "Goridge-compatible RPC and IPC bridge primitives for Rust"
+license = "MIT"
+readme = "README.md"
+repository = "https://github.com/lucasacoutinho/rustdge"
+homepage = "https://github.com/lucasacoutinho/rustdge"
+documentation = "https://docs.rs/rustdge"
+keywords = ["goridge", "rpc", "ipc", "php", "roadrunner"]
+categories = ["asynchronous", "encoding", "network-programming"]
+exclude = [
+    "/.dockerignore",
+    "/.github/**",
+    "/.remember/**",
+    "/benches/**",
+    "/examples/**",
+    "/tests/**",
+]
+
+[workspace]
+members = ["rustdge-macros", "examples/basic/rust-server"]
+resolver = "3"
+
+[features]
+default = []
+tokio = ["dep:tokio"]
+
+[dependencies]
+bitflags = "2.11.1"
+crc32fast = "1.5.0"
+gob = "0.1.0"
+prost = "0.14.3"
+rmp-serde = "1.3.1"
+rustdge-macros = { version = "0.1.0", path = "rustdge-macros" }
+serde = { version = "1.0.228", features = ["derive"] }
+serde_json = "1.0.150"
+serde_schema = "0.0.1"
+tokio = { version = "1", optional = true, features = ["io-util"] }
+
+[dev-dependencies]
+criterion = "0.5"
+rstest = "0.26.1"
+serde_schema_derive = "0.0.1"
+tokio = { version = "1", features = ["io-util", "macros", "rt"] }
+
+[[bench]]
+name = "frame"
+harness = false
+
+[[bench]]
+name = "rpc"
+harness = false
