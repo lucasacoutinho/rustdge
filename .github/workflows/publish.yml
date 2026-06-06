@@ -35,6 +35,15 @@ jobs:
       - name: Clippy
         run: cargo clippy --workspace --all-features --all-targets -- -D warnings
 
+      - name: Check macro crate dependency
+        if: ${{ inputs.crate == 'rustdge' }}
+        run: |
+          if ! cargo search rustdge-macros --limit 1 | grep -q '^rustdge-macros = "0.1.0"'; then
+            echo "rustdge-macros 0.1.0 is not available in the crates.io index yet."
+            echo "Publish rustdge-macros first, then rerun this workflow for rustdge."
+            exit 1
+          fi
+
       - name: Publish crate
         run: cargo publish -p "${{ inputs.crate }}"
         env:
