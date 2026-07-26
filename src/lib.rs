@@ -29,6 +29,6 @@ pub use relay::{AsyncRelay, AsyncSocketRelay};
 pub use relay::{PipeRelay, Relay, SocketRelay, StreamRelay};
 pub use rpc::{RpcClient, RpcError};
 pub use server::{
-    Request, RpcServer, ServerError, decode_request, encode_error_response, encode_response,
-    invoke, invoke_result,
+    DEFAULT_ASYNC_HANDLER_LIMIT, Request, RpcServer, ServerError, decode_request,
+    encode_error_response, encode_response, invoke, invoke_result,
 };

@@ -12,50 +12,56 @@ pub trait Relay {
 }
 
 pub struct SocketRelay<T> {
-    transport: T,
+    transport: Option<T>,
     max_payload_size: usize,
 }
 
 impl<T> SocketRelay<T> {
     pub fn new(transport: T) -> Self {
         SocketRelay {
-            transport,
+            transport: Some(transport),
             max_payload_size: DEFAULT_MAX_PAYLOAD_SIZE,
         }
     }
 
     pub fn with_max_payload_size(transport: T, max_payload_size: usize) -> Self {
         SocketRelay {
-            transport,
+            transport: Some(transport),
             max_payload_size,
         }
     }
 
-    pub fn into_inner(self) -> T {
-        self.transport
+    pub fn into_inner(self) -> Result<T, FrameError> {
+        self.transport.ok_or(FrameError::Closed)
     }
 }
 
 impl<T: Read + Write> Relay for SocketRelay<T> {
     fn send(&mut self, frame: &Frame) -> Result<(), FrameError> {
-        frame.write_to(&mut self.transport)?;
-        self.transport.flush()?;
+        let transport = self.transport.as_mut().ok_or(FrameError::Closed)?;
+        frame.write_to(&mut *transport)?;
+        transport.flush()?;
         Ok(())
     }
 
     fn receive(&mut self) -> Result<Frame, FrameError> {
-        read_frame_with_max_payload_size(&mut self.transport, self.max_payload_size)
+        let transport = self.transport.as_mut().ok_or(FrameError::Closed)?;
+        read_frame_with_max_payload_size(transport, self.max_payload_size)
     }
 
     fn close(&mut self) -> Result<(), FrameError> {
-        self.transport.flush()?;
+        let Some(mut transport) = self.transport.take() else {
+            return Ok(());
+        };
+
+        transport.flush()?;
         Ok(())
     }
 }
 
 #[cfg(feature = "tokio")]
 pub struct AsyncSocketRelay<T> {
-    transport: T,
+    transport: Option<T>,
     max_payload_size: usize,
 }
 
@@ -63,20 +69,20 @@ pub struct AsyncSocketRelay<T> {
 impl<T> AsyncSocketRelay<T> {
     pub fn new(transport: T) -> Self {
         AsyncSocketRelay {
-            transport,
+            transport: Some(transport),
             max_payload_size: DEFAULT_MAX_PAYLOAD_SIZE,
         }
     }
 
     pub fn with_max_payload_size(transport: T, max_payload_size: usize) -> Self {
         AsyncSocketRelay {
-            transport,
+            transport: Some(transport),
             max_payload_size,
         }
     }
 
-    pub fn into_inner(self) -> T {
-        self.transport
+    pub fn into_inner(self) -> Result<T, FrameError> {
+        self.transport.ok_or(FrameError::Closed)
     }
 }
 
@@ -88,19 +94,26 @@ where
     pub async fn send(&mut self, frame: &Frame) -> Result<(), FrameError> {
         use tokio::io::AsyncWriteExt;
 
-        frame.write_to_async(&mut self.transport).await?;
-        self.transport.flush().await?;
+        let transport = self.transport.as_mut().ok_or(FrameError::Closed)?;
+        frame.write_to_async(&mut *transport).await?;
+        transport.flush().await?;
         Ok(())
     }
 
     pub async fn receive(&mut self) -> Result<Frame, FrameError> {
-        read_frame_async_with_max_payload_size(&mut self.transport, self.max_payload_size).await
+        let transport = self.transport.as_mut().ok_or(FrameError::Closed)?;
+        read_frame_async_with_max_payload_size(transport, self.max_payload_size).await
     }
 
     pub async fn close(&mut self) -> Result<(), FrameError> {
         use tokio::io::AsyncWriteExt;
 
-        self.transport.flush().await?;
+        let Some(mut transport) = self.transport.take() else {
+            return Ok(());
+        };
+
+        transport.flush().await?;
+        transport.shutdown().await?;
         Ok(())
     }
 }
@@ -142,52 +155,63 @@ where
 }
 
 pub struct PipeRelay<R, W> {
-    input: R,
-    output: W,
+    input: Option<R>,
+    output: Option<W>,
     max_payload_size: usize,
 }
 
 impl<R, W> PipeRelay<R, W> {
     pub fn new(input: R, output: W) -> Self {
         PipeRelay {
-            input,
-            output,
+            input: Some(input),
+            output: Some(output),
             max_payload_size: DEFAULT_MAX_PAYLOAD_SIZE,
         }
     }
 
     pub fn with_max_payload_size(input: R, output: W, max_payload_size: usize) -> Self {
         PipeRelay {
-            input,
-            output,
+            input: Some(input),
+            output: Some(output),
             max_payload_size,
         }
     }
 
-    pub fn into_inner(self) -> (R, W) {
-        (self.input, self.output)
+    pub fn into_inner(self) -> Result<(R, W), FrameError> {
+        match (self.input, self.output) {
+            (Some(input), Some(output)) => Ok((input, output)),
+            _ => Err(FrameError::Closed),
+        }
     }
 }
 
 impl<R: Read, W: Write> Relay for PipeRelay<R, W> {
     fn send(&mut self, frame: &Frame) -> Result<(), FrameError> {
-        frame.write_to(&mut self.output)?;
-        self.output.flush()?;
+        let output = self.output.as_mut().ok_or(FrameError::Closed)?;
+        frame.write_to(&mut *output)?;
+        output.flush()?;
         Ok(())
     }
 
     fn receive(&mut self) -> Result<Frame, FrameError> {
-        read_frame_with_max_payload_size(&mut self.input, self.max_payload_size)
+        let input = self.input.as_mut().ok_or(FrameError::Closed)?;
+        read_frame_with_max_payload_size(input, self.max_payload_size)
     }
 
     fn close(&mut self) -> Result<(), FrameError> {
-        self.output.flush()?;
+        self.input.take();
+
+        let Some(mut output) = self.output.take() else {
+            return Ok(());
+        };
+
+        output.flush()?;
         Ok(())
     }
 }
 
 pub struct StreamRelay<T> {
-    transport: T,
+    transport: Option<T>,
     read_position: u64,
     max_payload_size: usize,
 }
@@ -195,7 +219,7 @@ pub struct StreamRelay<T> {
 impl<T> StreamRelay<T> {
     pub fn new(transport: T) -> Self {
         StreamRelay {
-            transport,
+            transport: Some(transport),
             read_position: 0,
             max_payload_size: DEFAULT_MAX_PAYLOAD_SIZE,
         }
@@ -203,34 +227,40 @@ impl<T> StreamRelay<T> {
 
     pub fn with_max_payload_size(transport: T, max_payload_size: usize) -> Self {
         StreamRelay {
-            transport,
+            transport: Some(transport),
             read_position: 0,
             max_payload_size,
         }
     }
 
-    pub fn into_inner(self) -> T {
-        self.transport
+    pub fn into_inner(self) -> Result<T, FrameError> {
+        self.transport.ok_or(FrameError::Closed)
     }
 }
 
 impl<T: Read + Write + Seek> Relay for StreamRelay<T> {
     fn send(&mut self, frame: &Frame) -> Result<(), FrameError> {
-        self.transport.seek(SeekFrom::End(0))?;
-        frame.write_to(&mut self.transport)?;
-        self.transport.flush()?;
+        let transport = self.transport.as_mut().ok_or(FrameError::Closed)?;
+        transport.seek(SeekFrom::End(0))?;
+        frame.write_to(&mut *transport)?;
+        transport.flush()?;
         Ok(())
     }
 
     fn receive(&mut self) -> Result<Frame, FrameError> {
-        self.transport.seek(SeekFrom::Start(self.read_position))?;
-        let frame = read_frame_with_max_payload_size(&mut self.transport, self.max_payload_size)?;
-        self.read_position = self.transport.stream_position()?;
+        let transport = self.transport.as_mut().ok_or(FrameError::Closed)?;
+        transport.seek(SeekFrom::Start(self.read_position))?;
+        let frame = read_frame_with_max_payload_size(&mut *transport, self.max_payload_size)?;
+        self.read_position = transport.stream_position()?;
         Ok(frame)
     }
 
     fn close(&mut self) -> Result<(), FrameError> {
-        self.transport.flush()?;
+        let Some(mut transport) = self.transport.take() else {
+            return Ok(());
+        };
+
+        transport.flush()?;
         Ok(())
     }
 }
@@ -240,6 +270,8 @@ mod tests {
     use super::*;
     use crate::frame::{Flags, Frame, StreamFlags, VERSION_1};
     use std::io::Cursor;
+    use std::net::{TcpListener, TcpStream};
+    use std::time::Duration;
 
     #[test]
     fn it_succeeds_on_loopback_without_manual_rewind() {
@@ -279,7 +311,70 @@ mod tests {
         assert_eq!(parsed, frame);
 
         relay.send(&frame).unwrap();
-        let (_, output) = relay.into_inner();
+        let (_, output) = relay.into_inner().unwrap();
         assert!(!output.into_inner().is_empty());
+    }
+
+    #[test]
+    fn closing_socket_relay_closes_the_transport() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut peer, _) = listener.accept().unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+        let mut relay = SocketRelay::new(client);
+
+        relay.close().unwrap();
+
+        assert!(matches!(
+            relay.send(&Frame::empty()),
+            Err(FrameError::Closed)
+        ));
+        let mut byte = [0];
+        assert_eq!(peer.read(&mut byte).unwrap(), 0);
+        assert!(matches!(relay.into_inner(), Err(FrameError::Closed)));
+    }
+
+    #[test]
+    fn closing_pipe_relay_disables_both_ends() {
+        let input = Cursor::new(Frame::empty().to_bytes());
+        let output = Cursor::new(Vec::new());
+        let mut relay = PipeRelay::new(input, output);
+
+        relay.close().unwrap();
+
+        assert!(matches!(
+            relay.send(&Frame::empty()),
+            Err(FrameError::Closed)
+        ));
+        assert!(matches!(relay.receive(), Err(FrameError::Closed)));
+        assert!(matches!(relay.into_inner(), Err(FrameError::Closed)));
+    }
+
+    #[test]
+    fn closing_stream_relay_makes_transport_unavailable() {
+        let mut relay = StreamRelay::new(Cursor::new(Vec::new()));
+
+        relay.close().unwrap();
+
+        assert!(matches!(relay.into_inner(), Err(FrameError::Closed)));
+    }
+
+    #[cfg(feature = "tokio")]
+    #[tokio::test]
+    async fn closing_async_socket_relay_closes_the_transport() {
+        use tokio::io::AsyncReadExt;
+
+        let (transport, mut peer) = tokio::io::duplex(64);
+        let mut relay = AsyncSocketRelay::new(transport);
+
+        relay.close().await.unwrap();
+
+        assert!(matches!(
+            relay.send(&Frame::empty()).await,
+            Err(FrameError::Closed)
+        ));
+        let mut byte = [0];
+        assert_eq!(peer.read(&mut byte).await.unwrap(), 0);
+        assert!(matches!(relay.into_inner(), Err(FrameError::Closed)));
     }
 }

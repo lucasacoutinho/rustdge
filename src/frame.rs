@@ -166,6 +166,7 @@ pub enum FrameError {
     InvalidHeaderLength(u8),
     TooManyOptions(usize),
     PayloadTooLarge(usize),
+    Closed,
     Io(std::io::Error),
     UnknownFlags(u8),
 }
@@ -298,8 +299,9 @@ pub fn parse_frame(frame: &[u8]) -> Result<Frame, FrameError> {
         return Err(FrameError::TooManyOptions(options_count));
     }
 
-    let payload_start = BASE_HEADER_LEN + options_count * WORD;
-    let payload_end = payload_start + header.payload_length as usize;
+    let payload_length =
+        usize::try_from(header.payload_length).map_err(|_| FrameError::TooShort)?;
+    let (payload_start, payload_end) = checked_payload_bounds(options_count, payload_length)?;
     if frame.len() < payload_end {
         return Err(FrameError::TooShort);
     }
@@ -316,6 +318,23 @@ pub fn parse_frame(frame: &[u8]) -> Result<Frame, FrameError> {
         payload,
         options,
     })
+}
+
+fn checked_payload_bounds(
+    options_count: usize,
+    payload_length: usize,
+) -> Result<(usize, usize), FrameError> {
+    let options_length = options_count
+        .checked_mul(WORD)
+        .ok_or(FrameError::TooShort)?;
+    let payload_start = BASE_HEADER_LEN
+        .checked_add(options_length)
+        .ok_or(FrameError::TooShort)?;
+    let payload_end = payload_start
+        .checked_add(payload_length)
+        .ok_or(FrameError::TooShort)?;
+
+    Ok((payload_start, payload_end))
 }
 
 pub fn write_frame(writer: &mut impl Write, frame: &[u8]) -> std::io::Result<()> {
@@ -668,6 +687,13 @@ mod tests {
         let buffer = build_frame(VERSION_1, Flags::ERROR | Flags::CODEC_JSON, b"hello", &[]);
         let result = parse_frame(&buffer[0..15]);
         assert!(matches!(result.unwrap_err(), FrameError::TooShort));
+    }
+
+    #[test]
+    fn it_rejects_overflowing_payload_bounds() {
+        let result = checked_payload_bounds(OPTIONS_MAX, usize::MAX);
+
+        assert!(matches!(result, Err(FrameError::TooShort)));
     }
 
     #[test]

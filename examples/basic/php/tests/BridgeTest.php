@@ -38,6 +38,22 @@ it('calls the JSON catalog over TCP', function (): void {
         ->toBe('mug-rpc');
 });
 
+it('keeps the JSON connection usable after a request decode error', function (): void {
+    $rpc = bridge_rpc(bridge_addr('RUSTDGE_JSON_TCP_ADDR', 'tcp://rust-server-json-tcp:6001'));
+
+    expect(fn() => $rpc->call('Catalog.List', 'wrong request shape'))
+        ->toThrow(ServiceException::class, 'failed to decode request body');
+
+    $result = $rpc->call('Catalog.List', [
+        'category' => 'books',
+    ]);
+
+    expect($result['products'])
+        ->toHaveCount(1)
+        ->and($result['products'][0]['sku'])
+        ->toBe('book-rust');
+});
+
 it('calls the JSON order flow over a Unix socket and surfaces service errors', function (): void {
     $rpc = bridge_rpc(bridge_addr('RUSTDGE_JSON_UNIX_ADDR', 'unix:///run/rustdge/json.sock'));
     $cart = [

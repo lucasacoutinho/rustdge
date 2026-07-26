@@ -2,19 +2,18 @@ use std::io::Cursor;
 
 use criterion::{BatchSize, Criterion, Throughput, black_box, criterion_group, criterion_main};
 use rustdge::{
-    Codec, Flags, Frame, GobCodec, Marshal, ProtoCodec, RawCodec, RpcServer, StreamRelay,
-    VERSION_1, WireCodec,
+    Codec, Flags, Frame, Marshal, ProtoCodec, RawCodec, RpcServer, StreamRelay, VERSION_1,
+    WireCodec,
 };
 use serde::{Deserialize, Serialize};
-use serde_schema_derive::SchemaSerialize;
 
-#[derive(Debug, Deserialize, Serialize, SchemaSerialize)]
+#[derive(Debug, Deserialize, Serialize)]
 struct GreetingRequest {
     #[serde(rename = "Name")]
     name: String,
 }
 
-#[derive(Debug, Deserialize, Serialize, SchemaSerialize)]
+#[derive(Debug, Deserialize, Serialize)]
 struct GreetingResponse {
     #[serde(rename = "Message")]
     message: String,
@@ -74,7 +73,7 @@ fn benchmark_server<A, Res, M, F>(
             || StreamRelay::new(Cursor::new(request.clone())),
             |mut relay| {
                 server.serve_once(&mut relay).unwrap();
-                black_box(relay.into_inner());
+                black_box(relay.into_inner().unwrap());
             },
             BatchSize::SmallInput,
         );
@@ -136,21 +135,6 @@ fn rpc(c: &mut Criterion) {
         |mut request: Vec<u8>| {
             request.extend_from_slice(b" from rustdge");
             request
-        },
-    );
-
-    let request = GreetingRequest {
-        name: "Antony".to_string(),
-    };
-
-    benchmark_server(
-        c,
-        "gob",
-        GobCodec,
-        "App.Hi",
-        &request,
-        |request: GreetingRequest| GreetingResponse {
-            message: format!("Hello, {} from rustdge", request.name),
         },
     );
 }

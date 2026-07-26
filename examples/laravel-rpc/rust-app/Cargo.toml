@@ -1,0 +1,10 @@
+[package]
+name = "rustdge-laravel-rpc-app"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+rustdge = { path = "../../..", features = ["tokio"] }
+serde = { version = "1.0.228", features = ["derive"] }
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }

@@ -1,6 +1,6 @@
 [package]
 name = "rustdge-macros"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 rust-version = "1.85"
 description = "Proc macros for rustdge RPC service registration"
@@ -17,6 +17,7 @@ include = ["Cargo.toml", "README.md", "src/**"]
 proc-macro = true
 
 [dependencies]
+proc-macro-crate = "3.5.0"
 proc-macro2 = "1.0.106"
 quote = "1.0.45"
 syn = { version = "2.0.117", features = ["full"] }

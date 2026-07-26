@@ -48,6 +48,14 @@ Runtime limits can also be tuned with environment variables:
 - `RUSTDGE_MAX_PAYLOAD_BYTES`, default `67108864`
 - `RUSTDGE_REQUEST_TIMEOUT_MS`, default `30000`
 
+Idle persistent connections do not consume the request timeout. The deadline
+starts when the first frame byte arrives and covers the remaining frame read,
+handler-capacity wait, synchronous handler, and response write. Blocking
+handlers are limited to `RUSTDGE_MAX_CLIENTS`; if a request times out, its
+handler keeps that slot until the synchronous function actually returns.
+Running synchronous Rust code cannot be force-cancelled safely, so process
+shutdown waits up to five seconds for blocking handlers before exiting.
+
 The example is split like a normal Rust application:
 
 - `config.rs` reads runtime configuration.

@@ -3,10 +3,12 @@ use std::str::Utf8Error;
 use std::sync::Arc;
 
 use crate::{
-    codec::{CodecError, Marshal, Unmarshal, WireCodec},
+    codec::{CodecError, Marshal, Unmarshal, WireCodec, codec_flags},
     frame::{Flags, Frame, FrameError, VERSION_1},
     relay::Relay,
 };
+
+pub const DEFAULT_ASYNC_HANDLER_LIMIT: usize = 256;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Request<'a> {
@@ -23,6 +25,10 @@ pub enum ServerError {
     Codec(CodecError),
     Frame(FrameError),
     MethodNotFound(String),
+    #[cfg(feature = "tokio")]
+    HandlerTask(tokio::task::JoinError),
+    #[cfg(feature = "tokio")]
+    HandlerCapacityClosed,
 }
 
 impl From<Utf8Error> for ServerError {
@@ -44,11 +50,14 @@ impl From<FrameError> for ServerError {
 }
 
 type Handler =
-    Box<dyn for<'request> Fn(&Request<'request>) -> Result<Frame, ServerError> + Send + Sync>;
+    Arc<dyn for<'request> Fn(&Request<'request>) -> Result<Frame, ServerError> + Send + Sync>;
 
+#[derive(Clone)]
 pub struct RpcServer<M> {
     marshaller: M,
     handlers: HashMap<String, Handler>,
+    #[cfg(feature = "tokio")]
+    async_handler_slots: Arc<tokio::sync::Semaphore>,
 }
 
 impl<M> RpcServer<M> {
@@ -56,15 +65,33 @@ impl<M> RpcServer<M> {
         RpcServer {
             marshaller,
             handlers: HashMap::new(),
+            #[cfg(feature = "tokio")]
+            async_handler_slots: Arc::new(tokio::sync::Semaphore::new(DEFAULT_ASYNC_HANDLER_LIMIT)),
         }
     }
 
-    pub fn handle_frame(&self, frame: &Frame) -> Result<Frame, ServerError> {
+    #[cfg(feature = "tokio")]
+    pub fn with_async_handler_limit(marshaller: M, max_handlers: std::num::NonZeroUsize) -> Self {
+        RpcServer {
+            marshaller,
+            handlers: HashMap::new(),
+            async_handler_slots: Arc::new(tokio::sync::Semaphore::new(max_handlers.get())),
+        }
+    }
+
+    pub fn handle_frame(&self, frame: &Frame) -> Result<Frame, ServerError>
+    where
+        M: WireCodec,
+    {
         let request = decode_request(frame)?;
+        if let Some(response) = codec_mismatch_response(&self.marshaller, &request) {
+            return Ok(response);
+        }
+
         let Some(handler) = self.handlers.get(request.method) else {
             let message = format!("method not found: {}", request.method);
             return Ok(encode_error_response(
-                request.flags,
+                self.marshaller.flag(),
                 request.seq,
                 request.method,
                 message.as_bytes(),
@@ -74,7 +101,10 @@ impl<M> RpcServer<M> {
         handler(&request)
     }
 
-    pub fn serve_once<R: Relay>(&self, relay: &mut R) -> Result<(), ServerError> {
+    pub fn serve_once<R: Relay>(&self, relay: &mut R) -> Result<(), ServerError>
+    where
+        M: WireCodec,
+    {
         let request = relay.receive()?;
         let response = self.handle_frame(&request)?;
         relay.send(&response)?;
@@ -84,10 +114,23 @@ impl<M> RpcServer<M> {
     #[cfg(feature = "tokio")]
     pub async fn serve_once_async<R>(&self, relay: &mut R) -> Result<(), ServerError>
     where
+        M: WireCodec + Clone + Send + Sync + 'static,
         R: crate::relay::AsyncRelay,
     {
         let request = relay.receive().await?;
-        let response = self.handle_frame(&request)?;
+        let handler_permit = self
+            .async_handler_slots
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| ServerError::HandlerCapacityClosed)?;
+        let server = self.clone();
+        let response = tokio::task::spawn_blocking(move || {
+            let _handler_permit = handler_permit;
+            server.handle_frame(&request)
+        })
+        .await
+        .map_err(ServerError::HandlerTask)??;
         relay.send(&response).await?;
         Ok(())
     }
@@ -107,7 +150,7 @@ where
         let marshaller = self.marshaller.clone();
         self.handlers.insert(
             method.into(),
-            Box::new(move |request| invoke(&marshaller, request, &handler)),
+            Arc::new(move |request| invoke(&marshaller, request, &handler)),
         );
     }
 
@@ -122,7 +165,7 @@ where
         let marshaller = self.marshaller.clone();
         self.handlers.insert(
             method.into(),
-            Box::new(move |request| invoke_result(&marshaller, request, &handler)),
+            Arc::new(move |request| invoke_result(&marshaller, request, &handler)),
         );
     }
 
@@ -197,6 +240,38 @@ pub fn encode_error_response(flags: Flags, seq: u32, method: &str, body: &[u8]) 
     encode_response(flags | Flags::ERROR, seq, method, body)
 }
 
+fn codec_mismatch_response<M: WireCodec>(marshaller: &M, request: &Request) -> Option<Frame> {
+    let expected = marshaller.flag();
+    let got = codec_flags(request.flags);
+
+    if got == expected {
+        return None;
+    }
+
+    let message = format!("codec mismatch: expected {expected:?}, got {got:?}");
+    Some(encode_error_response(
+        expected,
+        request.seq,
+        request.method,
+        message.as_bytes(),
+    ))
+}
+
+fn codec_error_response<M: WireCodec>(
+    marshaller: &M,
+    request: &Request,
+    context: &str,
+    err: CodecError,
+) -> Frame {
+    let message = format!("{context}: {err}");
+    encode_error_response(
+        marshaller.flag(),
+        request.seq,
+        request.method,
+        message.as_bytes(),
+    )
+}
+
 pub fn invoke<A, Res, M, F>(
     marshaller: &M,
     request: &Request,
@@ -206,9 +281,33 @@ where
     M: Unmarshal<A> + Marshal<Res> + WireCodec,
     F: Fn(A) -> Res + ?Sized,
 {
-    let args = marshaller.unmarshal(request.args)?;
+    if let Some(response) = codec_mismatch_response(marshaller, request) {
+        return Ok(response);
+    }
+
+    let args = match marshaller.unmarshal(request.args) {
+        Ok(args) => args,
+        Err(err) => {
+            return Ok(codec_error_response(
+                marshaller,
+                request,
+                "failed to decode request body",
+                err,
+            ));
+        }
+    };
     let res = handler(args);
-    let response = marshaller.marshal(&res)?;
+    let response = match marshaller.marshal(&res) {
+        Ok(response) => response,
+        Err(err) => {
+            return Ok(codec_error_response(
+                marshaller,
+                request,
+                "failed to encode response body",
+                err,
+            ));
+        }
+    };
 
     Ok(encode_response(
         marshaller.flag(),
@@ -228,11 +327,35 @@ where
     E: ToString,
     F: Fn(A) -> Result<Res, E> + ?Sized,
 {
-    let args = marshaller.unmarshal(request.args)?;
+    if let Some(response) = codec_mismatch_response(marshaller, request) {
+        return Ok(response);
+    }
+
+    let args = match marshaller.unmarshal(request.args) {
+        Ok(args) => args,
+        Err(err) => {
+            return Ok(codec_error_response(
+                marshaller,
+                request,
+                "failed to decode request body",
+                err,
+            ));
+        }
+    };
 
     match handler(args) {
         Ok(res) => {
-            let response = marshaller.marshal(&res)?;
+            let response = match marshaller.marshal(&res) {
+                Ok(response) => response,
+                Err(err) => {
+                    return Ok(codec_error_response(
+                        marshaller,
+                        request,
+                        "failed to encode response body",
+                        err,
+                    ));
+                }
+            };
 
             Ok(encode_response(
                 marshaller.flag(),
@@ -253,7 +376,6 @@ where
 #[cfg(test)]
 mod tests {
     use serde::{Deserialize, Serialize};
-    use serde_schema_derive::SchemaSerialize;
 
     use crate::codec::{Codec, GobCodec, ProtoCodec, RawCodec, WireCodec};
     use crate::relay::StreamRelay;
@@ -261,6 +383,9 @@ mod tests {
     use super::*;
     use rstest::rstest;
     use std::io::Cursor;
+    #[cfg(feature = "tokio")]
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     fn request_frame(seq: u32, method: &str, flags: Flags, args: &[u8]) -> Frame {
         let mut payload = method.as_bytes().to_vec();
@@ -315,7 +440,7 @@ mod tests {
         assert!(matches!(result.unwrap_err(), ServerError::MethodName(_)));
     }
 
-    #[derive(Serialize, Deserialize, Debug, PartialEq, SchemaSerialize)]
+    #[derive(Serialize, Deserialize, Debug, PartialEq)]
     struct Greeting {
         #[serde(rename = "Name")]
         name: String,
@@ -408,6 +533,119 @@ mod tests {
 
         assert!(frame.header.flags.contains(Flags::ERROR));
         assert_eq!(&frame.payload["App.Hi".len()..], b"customer is blocked");
+    }
+
+    #[test]
+    fn it_encodes_request_decode_failure_as_error_frame() {
+        let marshaller = Codec::Json;
+        let mut server = RpcServer::new(marshaller);
+        server.register("App.Hi", |g: Greeting| g);
+
+        let response = server
+            .handle_frame(&request_frame(
+                17,
+                "App.Hi",
+                marshaller.flag(),
+                br#""not a greeting""#,
+            ))
+            .unwrap();
+
+        assert_eq!(response.options, vec![17, "App.Hi".len() as u32]);
+        assert_eq!(codec_flags(response.header.flags), marshaller.flag());
+        assert!(response.header.flags.contains(Flags::ERROR));
+        assert!(
+            String::from_utf8_lossy(&response.payload["App.Hi".len()..])
+                .contains("failed to decode request body")
+        );
+    }
+
+    #[derive(Clone, Copy)]
+    struct FailingMarshalCodec;
+
+    impl WireCodec for FailingMarshalCodec {
+        fn flag(&self) -> Flags {
+            Flags::CODEC_JSON
+        }
+    }
+
+    impl Unmarshal<Greeting> for FailingMarshalCodec {
+        fn unmarshal(&self, bytes: &[u8]) -> Result<Greeting, CodecError> {
+            Codec::Json.unmarshal(bytes)
+        }
+    }
+
+    impl Marshal<Greeting> for FailingMarshalCodec {
+        fn marshal(&self, _value: &Greeting) -> Result<Vec<u8>, CodecError> {
+            Err(CodecError::RawExpected)
+        }
+    }
+
+    #[test]
+    fn it_encodes_response_marshal_failure_as_error_frame() {
+        let marshaller = FailingMarshalCodec;
+        let mut server = RpcServer::new(marshaller);
+        server.register("App.Hi", |g: Greeting| g);
+        let args = Codec::Json
+            .marshal(&Greeting {
+                name: "Anthony".into(),
+            })
+            .unwrap();
+
+        let response = server
+            .handle_frame(&request_frame(18, "App.Hi", marshaller.flag(), &args))
+            .unwrap();
+
+        assert_eq!(response.options, vec![18, "App.Hi".len() as u32]);
+        assert!(response.header.flags.contains(Flags::ERROR));
+        assert!(
+            String::from_utf8_lossy(&response.payload["App.Hi".len()..])
+                .contains("failed to encode response body")
+        );
+    }
+
+    #[test]
+    fn it_rejects_requests_encoded_with_another_codec() {
+        let marshaller = Codec::Json;
+        let called = Arc::new(AtomicBool::new(false));
+        let called_by_handler = called.clone();
+        let mut server = RpcServer::new(marshaller);
+        server.register("App.Number", move |value: u8| {
+            called_by_handler.store(true, Ordering::SeqCst);
+            value
+        });
+
+        let response = server
+            .handle_frame(&request_frame(
+                19,
+                "App.Number",
+                Flags::CODEC_MSGPACK,
+                &[0x31],
+            ))
+            .unwrap();
+
+        assert!(!called.load(Ordering::SeqCst));
+        assert_eq!(codec_flags(response.header.flags), marshaller.flag());
+        assert!(response.header.flags.contains(Flags::ERROR));
+        assert!(
+            String::from_utf8_lossy(&response.payload["App.Number".len()..])
+                .contains("codec mismatch")
+        );
+    }
+
+    #[test]
+    fn it_rejects_mismatched_codec_before_method_lookup() {
+        let marshaller = Codec::Json;
+        let server = RpcServer::new(marshaller);
+
+        let response = server
+            .handle_frame(&request_frame(20, "App.Missing", Flags::CODEC_MSGPACK, &[]))
+            .unwrap();
+
+        assert_eq!(codec_flags(response.header.flags), marshaller.flag());
+        assert!(response.header.flags.contains(Flags::ERROR));
+        let body = String::from_utf8_lossy(&response.payload["App.Missing".len()..]);
+        assert!(body.contains("codec mismatch"));
+        assert!(!body.contains("method not found"));
     }
 
     #[test]
@@ -529,28 +767,31 @@ mod tests {
     }
 
     #[test]
-    fn it_serves_gob_handlers() {
+    fn it_returns_an_error_frame_when_gob_is_requested() {
         let marshaller = GobCodec;
+        let called = Arc::new(AtomicBool::new(false));
+        let called_by_handler = called.clone();
         let mut server = RpcServer::new(marshaller);
-        server.register("App.Hi", |g: Greeting| Greeting {
-            name: format!("Hi {}", g.name),
+        server.register("App.Number", move |value: u8| {
+            called_by_handler.store(true, Ordering::SeqCst);
+            value
         });
 
-        let message = Greeting {
-            name: "Anthony".into(),
-        };
-        let args = marshaller.marshal(&message).unwrap();
-
         let response = server
-            .handle_frame(&request_frame(1, "App.Hi", marshaller.flag(), &args))
+            .handle_frame(&request_frame(
+                1,
+                "App.Number",
+                marshaller.flag(),
+                &[3, 6, 0, 1],
+            ))
             .unwrap();
 
-        assert_eq!(response.options, vec![1, "App.Hi".len() as u32]);
-        assert!(response.header.flags.contains(marshaller.flag()));
-
-        let body = &response.payload["App.Hi".len()..];
-        let decoded: Greeting = marshaller.unmarshal(body).unwrap();
-        assert_eq!(decoded.name, "Hi Anthony");
+        assert!(!called.load(Ordering::SeqCst));
+        assert!(response.header.flags.contains(Flags::ERROR));
+        assert!(
+            String::from_utf8_lossy(&response.payload["App.Number".len()..])
+                .contains("Gob encoding and decoding are unavailable")
+        );
     }
 
     #[test]
@@ -575,28 +816,23 @@ mod tests {
     }
 
     #[test]
-    fn it_succeeds_invoking_gob() {
+    fn it_rejects_invoking_gob() {
         let marshaller = GobCodec;
-        let message = Greeting {
-            name: "Anthony".into(),
-        };
-        let args = marshaller.marshal(&message).unwrap();
         let request = Request {
             seq: 1,
-            method: "App.Hi",
-            args: &args,
+            method: "App.Number",
+            args: &[3, 6, 0, 1],
             flags: marshaller.flag(),
         };
 
-        let handler = |g: Greeting| Greeting {
-            name: format!("Hi {}", g.name),
-        };
-
+        let handler = |value: u8| value;
         let frame = invoke(&marshaller, &request, &handler).unwrap();
-        let body = &frame.payload["App.Hi".len()..];
-        let decoded: Greeting = marshaller.unmarshal(body).unwrap();
 
-        assert_eq!(decoded, handler(message));
+        assert!(frame.header.flags.contains(Flags::ERROR));
+        assert!(
+            String::from_utf8_lossy(&frame.payload["App.Number".len()..])
+                .contains("Gob encoding and decoding are unavailable")
+        );
     }
 
     #[test]
@@ -629,7 +865,7 @@ mod tests {
 
         server.serve_once(&mut relay).unwrap();
 
-        let mut cursor = relay.into_inner();
+        let mut cursor = relay.into_inner().unwrap();
         cursor.set_position(request.to_bytes().len() as u64);
         let response = crate::frame::read_frame(&mut cursor).unwrap();
         assert_eq!(response.options, vec![1, "App.Hi".len() as u32]);
@@ -664,5 +900,106 @@ mod tests {
         let response = crate::frame::read_frame_async(&mut client).await.unwrap();
         assert_eq!(response.options, vec![1, "App.Hi".len() as u32]);
         assert!(response.payload.starts_with(b"App.Hi"));
+    }
+
+    #[cfg(feature = "tokio")]
+    #[tokio::test]
+    async fn async_serving_does_not_block_the_executor_thread() {
+        use crate::relay::AsyncSocketRelay;
+        use tokio::io::AsyncWriteExt;
+
+        let marshaller = Codec::Json;
+        let mut server = RpcServer::new(marshaller);
+        server.register("App.Slow", |g: Greeting| {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            g
+        });
+
+        let args = marshaller
+            .marshal(&Greeting {
+                name: "Anthony".into(),
+            })
+            .unwrap();
+        let request = request_frame(1, "App.Slow", marshaller.flag(), &args);
+        let (mut client, server_stream) = tokio::io::duplex(4096);
+        let mut relay = AsyncSocketRelay::new(server_stream);
+        client.write_all(&request.to_bytes()).await.unwrap();
+
+        let started = std::time::Instant::now();
+        let result = tokio::time::timeout(
+            std::time::Duration::from_millis(30),
+            server.serve_once_async(&mut relay),
+        )
+        .await;
+
+        assert!(result.is_err());
+        assert!(started.elapsed() < std::time::Duration::from_millis(150));
+    }
+
+    #[cfg(feature = "tokio")]
+    #[tokio::test]
+    async fn cancelled_async_handlers_remain_capacity_bounded() {
+        use crate::relay::AsyncSocketRelay;
+        use std::num::NonZeroUsize;
+        use tokio::io::AsyncWriteExt;
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_by_handler = calls.clone();
+        let marshaller = Codec::Json;
+        let mut server =
+            RpcServer::with_async_handler_limit(marshaller, NonZeroUsize::new(1).unwrap());
+        server.register("App.Slow", move |g: Greeting| {
+            calls_by_handler.fetch_add(1, Ordering::SeqCst);
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            g
+        });
+        let server = Arc::new(server);
+
+        let args = marshaller
+            .marshal(&Greeting {
+                name: "Anthony".into(),
+            })
+            .unwrap();
+        let request = request_frame(1, "App.Slow", marshaller.flag(), &args).to_bytes();
+
+        let (mut first_client, first_stream) = tokio::io::duplex(4096);
+        first_client.write_all(&request).await.unwrap();
+        let first_server = server.clone();
+        let first_task = tokio::spawn(async move {
+            let mut relay = AsyncSocketRelay::new(first_stream);
+            tokio::time::timeout(
+                std::time::Duration::from_millis(30),
+                first_server.serve_once_async(&mut relay),
+            )
+            .await
+        });
+
+        tokio::time::timeout(std::time::Duration::from_millis(50), async {
+            while calls.load(Ordering::SeqCst) == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("first handler should start");
+        assert!(first_task.await.unwrap().is_err());
+
+        let (mut second_client, second_stream) = tokio::io::duplex(4096);
+        second_client.write_all(&request).await.unwrap();
+        let second_server = server.clone();
+        let second_task = tokio::spawn(async move {
+            let mut relay = AsyncSocketRelay::new(second_stream);
+            tokio::time::timeout(
+                std::time::Duration::from_millis(30),
+                second_server.serve_once_async(&mut relay),
+            )
+            .await
+        });
+
+        assert!(second_task.await.unwrap().is_err());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(server.async_handler_slots.available_permits(), 0);
+
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert_eq!(server.async_handler_slots.available_permits(), 1);
     }
 }

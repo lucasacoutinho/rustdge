@@ -1,4 +1,4 @@
-use crate::codec::{CodecError, Marshal, Unmarshal, WireCodec};
+use crate::codec::{CodecError, Marshal, Unmarshal, WireCodec, codec_flags};
 use crate::frame::{Flags, Frame, FrameError, VERSION_1};
 use crate::relay::Relay;
 use std::str::Utf8Error;
@@ -50,7 +50,7 @@ where
         return Err(RpcError::Remote(String::from_utf8_lossy(body).into_owned()));
     }
 
-    if !frame.header.flags.contains(marshaller.flag()) {
+    if codec_flags(frame.header.flags) != marshaller.flag() {
         return Err(RpcError::CodecMismatch {
             expected: marshaller.flag(),
             got: frame.header.flags,
@@ -135,9 +135,8 @@ mod tests {
     use crate::relay::Relay;
     use rstest::rstest;
     use serde::{Deserialize, Serialize};
-    use serde_schema_derive::SchemaSerialize;
 
-    #[derive(Serialize, Deserialize, Debug, PartialEq, SchemaSerialize)]
+    #[derive(Serialize, Deserialize, Debug, PartialEq)]
     struct Greeting {
         #[serde(rename = "Name")]
         name: String,
@@ -224,6 +223,31 @@ mod tests {
                 expected: Flags::CODEC_JSON,
                 got: Flags::CODEC_MSGPACK
             }
+        ));
+    }
+
+    #[test]
+    fn it_fails_on_decode_of_ambiguous_codec_flags() {
+        let greeting = Greeting {
+            name: "Antony".into(),
+        };
+        let codec = Codec::Json;
+        let payload = codec.marshal(&greeting).unwrap();
+        let frame = response_frame(
+            1,
+            "App.Hi",
+            Flags::CODEC_JSON | Flags::CODEC_MSGPACK,
+            &payload,
+        );
+
+        let result = decode_response::<Greeting, Codec>(&codec, &frame, 1);
+
+        assert!(matches!(
+            result.unwrap_err(),
+            RpcError::CodecMismatch {
+                expected: Flags::CODEC_JSON,
+                got
+            } if got == (Flags::CODEC_JSON | Flags::CODEC_MSGPACK)
         ));
     }
 
@@ -333,22 +357,24 @@ mod tests {
     }
 
     #[test]
-    fn it_succeeds_relaying_gob() {
+    fn it_reports_gob_as_unavailable_before_relaying() {
         let marshaller = GobCodec;
         let message = Greeting {
             name: "Antony".into(),
         };
-        let payload = marshaller.marshal(&message).unwrap();
         let relay = MockRelay {
-            payload,
+            payload: Vec::new(),
             flag: marshaller.flag(),
             sent: None,
         };
 
         let mut client = RpcClient::new(relay, marshaller);
-        let result: Greeting = client.call("App.Hi", &message).unwrap();
+        let result: Result<Greeting, RpcError> = client.call("App.Hi", &message);
 
-        assert_eq!(message, result);
+        assert!(matches!(
+            result,
+            Err(RpcError::Codec(CodecError::GobDecoderUnavailable))
+        ));
     }
 
     #[test]

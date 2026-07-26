@@ -1,6 +1,6 @@
 [package]
 name = "rustdge"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.85"
 description = "Goridge-compatible RPC and IPC bridge primitives for Rust"
@@ -21,7 +21,11 @@ exclude = [
 ]
 
 [workspace]
-members = ["rustdge-macros", "examples/basic/rust-server"]
+members = [
+    "rustdge-macros",
+    "examples/basic/rust-server",
+    "examples/laravel-rpc/rust-app",
+]
 resolver = "3"
 
 [features]
@@ -31,20 +35,17 @@ tokio = ["dep:tokio"]
 [dependencies]
 bitflags = "2.11.1"
 crc32fast = "1.5.0"
-gob = "0.1.0"
 prost = "0.14.3"
 rmp-serde = "1.3.1"
-rustdge-macros = { version = "0.1.0", path = "rustdge-macros" }
+rustdge-macros = { version = "0.1.1", path = "rustdge-macros" }
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.150"
-serde_schema = "0.0.1"
-tokio = { version = "1", optional = true, features = ["io-util"] }
+tokio = { version = "1", optional = true, features = ["io-util", "rt", "sync"] }
 
 [dev-dependencies]
 criterion = "0.5"
 rstest = "0.26.1"
-serde_schema_derive = "0.0.1"
-tokio = { version = "1", features = ["io-util", "macros", "rt"] }
+tokio = { version = "1", features = ["io-util", "macros", "rt", "time"] }
 
 [[bench]]
 name = "frame"

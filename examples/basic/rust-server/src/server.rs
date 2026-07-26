@@ -2,13 +2,15 @@ use crate::app::AppState;
 use crate::config::{CodecMode, Config, Endpoint};
 use crate::proto::{HelloRequest, HelloResponse};
 use crate::rpc::register_methods;
-use rustdge::{AsyncSocketRelay, Codec, FrameError, ProtoCodec, RawCodec, RpcServer, ServerError};
+use rustdge::{
+    AsyncSocketRelay, Codec, FrameError, ProtoCodec, RawCodec, RpcServer, ServerError, WireCodec,
+};
 use std::io::ErrorKind;
 #[cfg(unix)]
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, BufReader};
 use tokio::net::TcpListener;
 #[cfg(unix)]
 use tokio::net::UnixListener;
@@ -27,9 +29,10 @@ pub async fn run(config: Config) -> std::io::Result<()> {
 
 async fn run_server<M>(config: Config, server: RpcServer<M>) -> std::io::Result<()>
 where
-    M: Send + Sync + 'static,
+    M: WireCodec + Send + Sync + 'static,
 {
     let clients = Arc::new(Semaphore::new(config.max_clients));
+    let handler_slots = Arc::new(Semaphore::new(config.max_clients));
     let server = Arc::new(server);
 
     match config.endpoint {
@@ -38,6 +41,7 @@ where
                 addr,
                 server,
                 clients,
+                handler_slots,
                 config.request_timeout,
                 config.max_payload_size,
             )
@@ -49,6 +53,7 @@ where
                 path,
                 server,
                 clients,
+                handler_slots,
                 config.request_timeout,
                 config.max_payload_size,
             )
@@ -57,13 +62,17 @@ where
     }
 }
 
-async fn run_tcp(
+async fn run_tcp<M>(
     addr: String,
-    server: Arc<RpcServer<impl Send + Sync + 'static>>,
+    server: Arc<RpcServer<M>>,
     clients: Arc<Semaphore>,
+    handler_slots: Arc<Semaphore>,
     request_timeout: Duration,
     max_payload_size: usize,
-) -> std::io::Result<()> {
+) -> std::io::Result<()>
+where
+    M: WireCodec + Send + Sync + 'static,
+{
     let listener = TcpListener::bind(&addr).await?;
     let shutdown = tokio::signal::ctrl_c();
 
@@ -86,11 +95,13 @@ async fn run_tcp(
                         continue;
                     };
                     let server = server.clone();
+                    let handler_slots = handler_slots.clone();
                     tokio::spawn(async move {
                         serve_client(
                             stream,
                             peer.to_string(),
                             server,
+                            handler_slots,
                             request_timeout,
                             max_payload_size,
                             permit,
@@ -106,13 +117,17 @@ async fn run_tcp(
 }
 
 #[cfg(unix)]
-async fn run_unix(
+async fn run_unix<M>(
     path: PathBuf,
-    server: Arc<RpcServer<impl Send + Sync + 'static>>,
+    server: Arc<RpcServer<M>>,
     clients: Arc<Semaphore>,
+    handler_slots: Arc<Semaphore>,
     request_timeout: Duration,
     max_payload_size: usize,
-) -> std::io::Result<()> {
+) -> std::io::Result<()>
+where
+    M: WireCodec + Send + Sync + 'static,
+{
     prepare_unix_socket(&path)?;
     let listener = UnixListener::bind(&path)?;
     let shutdown = tokio::signal::ctrl_c();
@@ -140,12 +155,14 @@ async fn run_unix(
                         continue;
                     };
                     let server = server.clone();
+                    let handler_slots = handler_slots.clone();
 
                     tokio::spawn(async move {
                         serve_client(
                             stream,
                             peer,
                             server,
+                            handler_slots,
                             request_timeout,
                             max_payload_size,
                             permit,
@@ -179,24 +196,84 @@ fn remove_unix_socket(path: &Path) -> std::io::Result<()> {
     }
 }
 
-async fn serve_client<T>(
+#[derive(Debug)]
+enum ServeRequestError {
+    Server(ServerError),
+    Join(tokio::task::JoinError),
+    HandlerCapacityClosed,
+}
+
+async fn serve_client<T, M>(
     stream: T,
     peer: String,
-    server: Arc<RpcServer<impl Send + Sync + 'static>>,
+    server: Arc<RpcServer<M>>,
+    handler_slots: Arc<Semaphore>,
     request_timeout: Duration,
     max_payload_size: usize,
     _permit: OwnedSemaphorePermit,
 ) where
     T: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    M: WireCodec + Send + Sync + 'static,
 {
-    let mut relay = AsyncSocketRelay::with_max_payload_size(stream, max_payload_size);
+    let mut stream = BufReader::new(stream);
 
     loop {
-        match tokio::time::timeout(request_timeout, server.serve_once_async(&mut relay)).await {
+        match stream.fill_buf().await {
+            Ok([]) => break,
+            Ok(_) => {}
+            Err(err) if is_disconnect(&err) => break,
+            Err(err) => {
+                eprintln!("client {peer} failed while waiting for a request: {err}");
+                break;
+            }
+        }
+
+        let serve_request = async {
+            let mut relay = AsyncSocketRelay::with_max_payload_size(&mut stream, max_payload_size);
+            let request = relay
+                .receive()
+                .await
+                .map_err(ServerError::from)
+                .map_err(ServeRequestError::Server)?;
+            let handler_permit = handler_slots
+                .clone()
+                .acquire_owned()
+                .await
+                .map_err(|_| ServeRequestError::HandlerCapacityClosed)?;
+            let server = server.clone();
+            let handler_task = tokio::task::spawn_blocking(move || {
+                let _handler_permit = handler_permit;
+                server.handle_frame(&request)
+            });
+            let response = handler_task
+                .await
+                .map_err(ServeRequestError::Join)?
+                .map_err(ServeRequestError::Server)?;
+            relay
+                .send(&response)
+                .await
+                .map_err(ServerError::from)
+                .map_err(ServeRequestError::Server)?;
+            Ok::<(), ServeRequestError>(())
+        };
+
+        match tokio::time::timeout(request_timeout, serve_request).await {
             Ok(Ok(())) => {}
-            Ok(Err(ServerError::Frame(FrameError::Io(err)))) if is_disconnect(&err) => break,
-            Ok(Err(err)) => {
+            Ok(Err(ServeRequestError::Server(ServerError::Frame(FrameError::Io(err)))))
+                if is_disconnect(&err) =>
+            {
+                break;
+            }
+            Ok(Err(ServeRequestError::Server(err))) => {
                 eprintln!("client {peer} failed: {err:?}");
+                break;
+            }
+            Ok(Err(ServeRequestError::Join(err))) => {
+                eprintln!("client {peer} handler task failed: {err}");
+                break;
+            }
+            Ok(Err(ServeRequestError::HandlerCapacityClosed)) => {
+                eprintln!("client {peer} failed: handler capacity is closed");
                 break;
             }
             Err(_) => {

@@ -1,5 +1,6 @@
 use proc_macro::TokenStream;
-use proc_macro2::{Span, TokenStream as TokenStream2};
+use proc_macro_crate::{FoundCrate, crate_name};
+use proc_macro2::{Ident, Span, TokenStream as TokenStream2};
 use quote::quote;
 use syn::{
     Attribute, Expr, ExprLit, FnArg, GenericArgument, ImplItem, ItemImpl, Lit, Meta, MetaNameValue,
@@ -68,7 +69,18 @@ pub fn rpc_service(args: TokenStream, item: TokenStream) -> TokenStream {
     let self_ty = &item_impl.self_ty;
     let generics = &item_impl.generics;
     let (impl_generics, _, where_clause) = generics.split_for_impl();
-    let bounds = routes.iter().map(Route::bounds);
+    let rustdge = match rustdge_crate_path() {
+        Ok(path) => path,
+        Err(err) => {
+            let diagnostic = err.to_compile_error();
+            return quote! {
+                #item_impl
+                #diagnostic
+            }
+            .into();
+        }
+    };
+    let bounds = routes.iter().map(|route| route.bounds(&rustdge));
     let registrations = routes.iter().map(Route::registration);
 
     quote! {
@@ -76,7 +88,7 @@ pub fn rpc_service(args: TokenStream, item: TokenStream) -> TokenStream {
 
         impl #impl_generics #self_ty #where_clause {
             pub fn register_rpc<M>(
-                server: &mut ::rustdge::RpcServer<M>,
+                server: &mut #rustdge::RpcServer<M>,
                 service: ::std::sync::Arc<Self>,
             )
             where
@@ -89,6 +101,20 @@ pub fn rpc_service(args: TokenStream, item: TokenStream) -> TokenStream {
         }
     }
     .into()
+}
+
+fn rustdge_crate_path() -> syn::Result<TokenStream2> {
+    match crate_name("rustdge") {
+        Ok(FoundCrate::Itself) => Ok(quote!(crate)),
+        Ok(FoundCrate::Name(name)) => {
+            let ident = Ident::new(&name, Span::call_site());
+            Ok(quote!(::#ident))
+        }
+        Err(err) => Err(syn::Error::new(
+            Span::call_site(),
+            format!("failed to resolve the `rustdge` dependency: {err}"),
+        )),
+    }
 }
 
 struct Route {
@@ -110,21 +136,21 @@ impl Response {
 }
 
 impl Route {
-    fn bounds(&self) -> TokenStream2 {
+    fn bounds(&self, rustdge: &TokenStream2) -> TokenStream2 {
         let request_ty = &self.request_ty;
 
         match &self.response {
             Response::Value(response_ty) => quote! {
-                M: ::rustdge::Unmarshal<#request_ty>
-                    + ::rustdge::Marshal<#response_ty>
-                    + ::rustdge::WireCodec,
+                M: #rustdge::Unmarshal<#request_ty>
+                    + #rustdge::Marshal<#response_ty>
+                    + #rustdge::WireCodec,
                 #request_ty: 'static,
                 #response_ty: 'static,
             },
             Response::Result { ok, err } => quote! {
-                M: ::rustdge::Unmarshal<#request_ty>
-                    + ::rustdge::Marshal<#ok>
-                    + ::rustdge::WireCodec,
+                M: #rustdge::Unmarshal<#request_ty>
+                    + #rustdge::Marshal<#ok>
+                    + #rustdge::WireCodec,
                 #request_ty: 'static,
                 #ok: 'static,
                 #err: ::std::string::ToString + 'static,
